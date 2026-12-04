@@ -18,7 +18,7 @@ assert settings.bl_rna.properties["resolution"].hard_max == 1024
 assert settings.fit_resolution_to_aspect is True
 assert settings.base_shape == "SILHOUETTE"
 assert settings.quad_preserve_sharp is True
-assert settings.quad_backend == "REQUAD_ADAPTIVE"
+assert "quad_backend" not in settings.bl_rna.properties
 assert settings.preview_resolution == 128
 assert hasattr(bpy.ops.object, "orthorelief_cad_quad_remesh")
 assert hasattr(bpy.ops.object, "orthorelief_preview_start")
@@ -39,7 +39,7 @@ print(
         "mcp_addon_enabled": False,
         "resolution_max": 1024,
         "cad_quad_operator": True,
-        "adaptive_backend_default": settings.quad_backend,
+        "adaptive_backend_removed": "quad_backend" not in settings.bl_rna.properties,
         "live_preview_operator": True,
         "open_crease_seams_default": settings.quad_preserve_sharp,
         "object": result.name,

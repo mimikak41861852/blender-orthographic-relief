@@ -20,7 +20,8 @@ from bpy.props import (
 
 from .core import (
     PREVIEW_OBJECT_NAME,
-    finalize_adaptive_quad_for_cad,
+    apply_draft_angle_colors,
+    clear_draft_angle_colors,
     generate_relief,
     quad_remesh_for_cad,
     refresh_relief_preview,
@@ -28,18 +29,7 @@ from .core import (
 )
 
 
-REQUAD_RELEASE_URL = "https://github.com/mlstr0m/requad/releases/latest"
 _preview_request_id = 0
-_adaptive_request_id = 0
-
-
-def _requad_available(context) -> bool:
-    if context is None or not hasattr(context.scene, "requad"):
-        return False
-    return any(
-        module == "requad" or module.endswith(".requad")
-        for module in context.preferences.addons.keys()
-    )
 
 
 def _select_preview(preview) -> None:
@@ -129,92 +119,6 @@ def _preview_setting_changed(self, context):
         return None
 
     bpy.app.timers.register(refresh_after_debounce, first_interval=0.2)
-
-
-def _find_adaptive_output(source_name, before_names):
-    prefix = source_name + "_requad"
-    candidates = [
-        obj
-        for obj in bpy.data.objects
-        if obj.type == "MESH"
-        and obj.name not in before_names
-        and obj.name.startswith(prefix)
-    ]
-    return max(candidates, key=lambda obj: obj.name, default=None)
-
-
-def _finish_adaptive_output(
-    scene,
-    source_name,
-    before_names,
-    target_faces,
-    preserve_sharp,
-    sharp_angle,
-):
-    settings = scene.orthographic_relief_settings
-    output = _find_adaptive_output(source_name, before_names)
-    if output is None:
-        settings.quad_status = "Adaptive remesh ended without an output mesh"
-        return None
-    result = finalize_adaptive_quad_for_cad(
-        source_object=source_name,
-        output_object=output.name,
-        target_faces=target_faces,
-        preserve_sharp=preserve_sharp,
-        sharp_angle=sharp_angle,
-    )
-    if result["subd_safe"]:
-        settings.quad_status = (
-            f"Adaptive: {result['face_count']:,} quads | "
-            f"crease boundaries {result['boundary_edge_count']:,} | "
-            f"coverage p95 {result['coverage_p95']:.5g}"
-        )
-    else:
-        settings.quad_status = (
-            f"Adaptive result needs review: {result['non_quad_face_count']} "
-            f"non-quads, {result['invalid_edge_count']} invalid edges"
-        )
-    return result
-
-
-def _watch_adaptive_output(
-    scene_name,
-    source_name,
-    before_names,
-    target_faces,
-    preserve_sharp,
-    sharp_angle,
-):
-    global _adaptive_request_id
-    _adaptive_request_id += 1
-    request_id = _adaptive_request_id
-
-    def poll_requad():
-        if request_id != _adaptive_request_id:
-            return None
-        scene = bpy.data.scenes.get(scene_name)
-        if scene is None:
-            return None
-        progress = getattr(bpy.context.window_manager, "requad_progress", -1)
-        if progress >= 0:
-            return 0.25
-        try:
-            _finish_adaptive_output(
-                scene,
-                source_name,
-                before_names,
-                target_faces,
-                preserve_sharp,
-                sharp_angle,
-            )
-        except Exception as exc:
-            traceback.print_exc()
-            scene.orthographic_relief_settings.quad_status = (
-                f"Adaptive post-process error: {exc}"
-            )
-        return None
-
-    bpy.app.timers.register(poll_requad, first_interval=0.25)
 
 
 class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
@@ -364,22 +268,6 @@ class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
     preview_source: StringProperty(default="", options={"HIDDEN"})
     preview_source_was_hidden: BoolProperty(default=False, options={"HIDDEN"})
     preview_status: StringProperty(default="", options={"HIDDEN"})
-    quad_backend: EnumProperty(
-        name="Remesher",
-        items=[
-            (
-                "REQUAD_ADAPTIVE",
-                "Adaptive Detail (ReQuad)",
-                "Curvature-adaptive QuadWild bi-MDF topology with optional density paint",
-            ),
-            (
-                "QUADRIFLOW_NATIVE",
-                "Blender QuadriFlow",
-                "Blender's bundled uniform-density QuadriFlow remesher",
-            ),
-        ],
-        default="REQUAD_ADAPTIVE",
-    )
     quad_target_faces: IntProperty(
         name="Target Quad Faces",
         description="Approximate face count for the Rhino/SubD-friendly copy",
@@ -410,42 +298,49 @@ class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
         description="Bake Corrective Smooth and other modifiers into the remesh source",
         default=True,
     )
-    quad_adaptive_size: FloatProperty(
-        name="Detail Adaptivity",
-        description="Use smaller quads on curved detail and larger quads on flat regions",
-        default=100.0,
-        min=0.0,
-        max=100.0,
-        subtype="PERCENTAGE",
-    )
-    quad_adaptive_count: BoolProperty(
-        name="Quality Priority",
-        description="Allow adaptive sizing to take priority over an exact target count",
-        default=False,
-    )
-    quad_paint_density: BoolProperty(
-        name="Use Density Paint",
-        description=(
-            "Use the active color attribute: red creates finer quads and cyan "
-            "creates coarser quads"
-        ),
-        default=False,
-    )
-    quad_sharp_angle: FloatProperty(
-        name="Sharp Angle",
-        description="Feature angle for ReQuad guides and optional Rhino crease seams",
-        default=35.0,
-        min=0.0,
-        max=90.0,
-    )
-    quad_relax_iterations: IntProperty(
-        name="Project / Relax",
-        description="Relax quad flow and re-project every pass onto the detailed source",
-        default=20,
-        min=0,
-        max=50,
-    )
     quad_status: StringProperty(default="", options={"HIDDEN"})
+    draft_pull_axis: EnumProperty(
+        name="Pull Direction",
+        description="Mold pull direction used for the draft angle check",
+        items=[
+            (
+                "STORED",
+                "Projection Direction",
+                "Use the direction stored on the relief when it was generated (+Z by default)",
+            ),
+            ("Z", "+Z", "Pull along +Z"),
+            ("-Z", "-Z", "Pull along -Z"),
+            ("X", "+X", "Pull along +X"),
+            ("-X", "-X", "Pull along -X"),
+            ("Y", "+Y", "Pull along +Y"),
+            ("-Y", "-Y", "Pull along -Y"),
+        ],
+        default="STORED",
+    )
+    draft_threshold: FloatProperty(
+        name="Minimum Draft (deg)",
+        description="Faces with less draft than this (in degrees) are marked insufficient",
+        default=3.0,
+        min=0.0,
+        max=45.0,
+    )
+    draft_near_margin: FloatProperty(
+        name="Near Band (deg)",
+        description="Faces within this many degrees above the minimum are marked as borderline",
+        default=2.0,
+        min=0.0,
+        max=45.0,
+    )
+    draft_exclude_side_walls: BoolProperty(
+        name="Exclude Side Walls",
+        description=(
+            "Only grade the relief surface; side walls and the back (outside the "
+            "ReliefSurface group) are shown in gray because silhouette walls are "
+            "parallel to the pull direction by construction"
+        ),
+        default=True,
+    )
+    draft_status: StringProperty(default="", options={"HIDDEN"})
 
 
 class ORTHORELIEF_OT_PreviewStart(bpy.types.Operator):
@@ -605,78 +500,6 @@ class ORTHORELIEF_OT_CADQuadRemesh(bpy.types.Operator):
         source = context.active_object
         settings.quad_status = ""
 
-        if settings.quad_backend == "REQUAD_ADAPTIVE":
-            if not _requad_available(context):
-                self.report(
-                    {"ERROR"},
-                    "ReQuad is not installed or enabled; install it from the official release",
-                )
-                return {"CANCELLED"}
-
-            requad = context.scene.requad
-            # Organic performs ReQuad's quad-only singularity cleanup. Rhino
-            # crease seams are added deterministically in our post-process.
-            requad.preset = "ORGANIC"
-            requad.target_count = settings.quad_target_faces
-            requad.count_mode = "QUADS"
-            requad.adaptive_size = settings.quad_adaptive_size
-            requad.adaptive_count = settings.quad_adaptive_count
-            requad.use_paint_density = settings.quad_paint_density
-            requad.pre_remesh = True
-            requad.relax_iterations = settings.quad_relax_iterations
-            requad.sharp_angle = settings.quad_sharp_angle
-            requad.guide_sharp = True
-            requad.guide_seams = False
-            requad.material_guides = False
-            requad.keep_materials = False
-            requad.transfer_uvs = False
-            requad.transfer_weights = False
-            requad.smooth_result = True
-            requad.hide_original = False
-            before_names = set(bpy.data.objects.keys())
-            settings.quad_status = "Adaptive remesh running..."
-            try:
-                status = bpy.ops.requad.remesh()
-            except Exception as exc:
-                traceback.print_exc()
-                settings.quad_status = f"Adaptive remesh error: {exc}"
-                self.report({"ERROR"}, str(exc))
-                return {"CANCELLED"}
-
-            if "CANCELLED" in status:
-                settings.quad_status = "Adaptive remesh was cancelled"
-                return {"CANCELLED"}
-            if "FINISHED" in status:
-                try:
-                    result = _finish_adaptive_output(
-                        context.scene,
-                        source.name,
-                        before_names,
-                        settings.quad_target_faces,
-                        settings.quad_preserve_sharp,
-                        settings.quad_sharp_angle,
-                    )
-                except Exception as exc:
-                    traceback.print_exc()
-                    settings.quad_status = f"Adaptive post-process error: {exc}"
-                    self.report({"ERROR"}, str(exc))
-                    return {"CANCELLED"}
-                if result is None:
-                    self.report({"ERROR"}, settings.quad_status)
-                    return {"CANCELLED"}
-                self.report({"INFO"}, settings.quad_status)
-            else:
-                _watch_adaptive_output(
-                    context.scene.name,
-                    source.name,
-                    before_names,
-                    settings.quad_target_faces,
-                    settings.quad_preserve_sharp,
-                    settings.quad_sharp_angle,
-                )
-                self.report({"INFO"}, "Adaptive remesh started; progress is shown by ReQuad")
-            return {"FINISHED"}
-
         try:
             result = quad_remesh_for_cad(
                 source_object=source.name,
@@ -709,6 +532,80 @@ class ORTHORELIEF_OT_CADQuadRemesh(bpy.types.Operator):
             else:
                 message += "; closed manifold"
             self.report({"INFO"}, message)
+        return {"FINISHED"}
+
+
+_DRAFT_PULL_VECTORS = {
+    "Z": (0.0, 0.0, 1.0),
+    "-Z": (0.0, 0.0, -1.0),
+    "X": (1.0, 0.0, 0.0),
+    "-X": (-1.0, 0.0, 0.0),
+    "Y": (0.0, 1.0, 0.0),
+    "-Y": (0.0, -1.0, 0.0),
+}
+
+
+class ORTHORELIEF_OT_DraftAngleApply(bpy.types.Operator):
+    bl_idname = "object.orthorelief_draft_angle_apply"
+    bl_label = "Apply Draft Angle Colors"
+    bl_description = (
+        "Color-code the active mesh by draft angle relative to the mold pull "
+        "direction: green is sufficient, yellow is borderline, red is below "
+        "the minimum, and magenta is an undercut risk"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None and context.active_object.type == "MESH"
+
+    def execute(self, context):
+        settings = context.scene.orthographic_relief_settings
+        pull_direction = _DRAFT_PULL_VECTORS.get(settings.draft_pull_axis)
+        try:
+            result = apply_draft_angle_colors(
+                target_object=context.active_object.name,
+                pull_direction=pull_direction,
+                threshold_degrees=settings.draft_threshold,
+                near_margin_degrees=settings.draft_near_margin,
+                exclude_side_walls=settings.draft_exclude_side_walls,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        counts = result["counts"]
+        settings.draft_status = (
+            f"OK {counts['OK']:,} | near {counts['NEAR']:,} | "
+            f"low {counts['LOW']:,} | undercut {counts['UNDERCUT']:,}"
+        )
+        if result["min_draft_degrees"] is not None:
+            settings.draft_status += f" | min {result['min_draft_degrees']:.1f} deg"
+        self.report({"INFO"}, f"Draft angle colors applied to {result['object_name']}")
+        return {"FINISHED"}
+
+
+class ORTHORELIEF_OT_DraftAngleClear(bpy.types.Operator):
+    bl_idname = "object.orthorelief_draft_angle_clear"
+    bl_label = "Clear Draft Angle Colors"
+    bl_description = "Remove the draft angle color attribute and its display material"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None and context.active_object.type == "MESH"
+
+    def execute(self, context):
+        settings = context.scene.orthographic_relief_settings
+        try:
+            clear_draft_angle_colors(target_object=context.active_object.name)
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        settings.draft_status = ""
+        self.report({"INFO"}, "Draft angle colors cleared")
         return {"FINISHED"}
 
 
@@ -801,45 +698,43 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         )
         layout.label(text="Undercut-free along the selected view direction", icon="INFO")
 
+        draft_box = layout.box()
+        draft_box.label(text="Draft Angle (Mold Release)", icon="COLOR")
+        draft_box.prop(settings, "draft_pull_axis")
+        draft_box.prop(settings, "draft_threshold")
+        draft_box.prop(settings, "draft_near_margin")
+        draft_box.prop(settings, "draft_exclude_side_walls")
+        row = draft_box.row(align=True)
+        row.operator(
+            "object.orthorelief_draft_angle_apply",
+            text="Apply Colors",
+            icon="CHECKMARK",
+        )
+        row.operator(
+            "object.orthorelief_draft_angle_clear",
+            text="Clear",
+            icon="X",
+        )
+        draft_box.label(text="Green OK / yellow near / red low / magenta undercut", icon="INFO")
+        if settings.draft_status:
+            draft_box.label(text=settings.draft_status, icon="INFO")
+
         quad_box = layout.box()
         quad_box.label(text="CAD / Rhino Quad Mesh", icon="MESH_GRID")
-        quad_box.prop(settings, "quad_backend")
         quad_box.prop(settings, "quad_target_faces")
         quad_box.prop(settings, "quad_preserve_sharp")
         if settings.quad_preserve_sharp:
             quad_box.label(text="Open seams become Rhino SubD creases", icon="INFO")
         else:
             quad_box.label(text="Sharp seams off: prefer a closed solid", icon="INFO")
-        if settings.quad_backend == "REQUAD_ADAPTIVE":
-            if _requad_available(context):
-                quad_box.prop(settings, "quad_adaptive_size", slider=True)
-                quad_box.prop(settings, "quad_adaptive_count")
-                quad_box.prop(settings, "quad_paint_density")
-                quad_box.prop(settings, "quad_sharp_angle")
-                quad_box.prop(settings, "quad_relax_iterations")
-                quad_box.label(text="Fine detail gets smaller local quads", icon="INFO")
-                quad_box.operator(
-                    "object.orthorelief_cad_quad_remesh",
-                    text="Create Adaptive CAD Quad Copy",
-                    icon="MOD_REMESH",
-                )
-            else:
-                quad_box.label(text="ReQuad is not installed or enabled", icon="ERROR")
-                download = quad_box.operator(
-                    "wm.url_open",
-                    text="Open Official ReQuad Download",
-                    icon="URL",
-                )
-                download.url = REQUAD_RELEASE_URL
-        else:
-            quad_box.prop(settings, "quad_apply_modifiers")
-            quad_box.prop(settings, "quad_preserve_boundary")
-            quad_box.prop(settings, "quad_use_symmetry")
-            quad_box.operator(
-                "object.orthorelief_cad_quad_remesh",
-                text="Create Native CAD Quad Copy",
-                icon="MOD_REMESH",
-            )
+        quad_box.prop(settings, "quad_apply_modifiers")
+        quad_box.prop(settings, "quad_preserve_boundary")
+        quad_box.prop(settings, "quad_use_symmetry")
+        quad_box.operator(
+            "object.orthorelief_cad_quad_remesh",
+            text="Create Native CAD Quad Copy",
+            icon="MOD_REMESH",
+        )
         if settings.quad_status:
             quad_box.label(text=settings.quad_status, icon="INFO")
         quad_box.label(text="Rhino: OBJ > ToSubD > ToNURBS > STEP", icon="INFO")
@@ -852,6 +747,8 @@ CLASSES = (
     ORTHORELIEF_OT_PreviewStop,
     ORTHORELIEF_OT_Generate,
     ORTHORELIEF_OT_CADQuadRemesh,
+    ORTHORELIEF_OT_DraftAngleApply,
+    ORTHORELIEF_OT_DraftAngleClear,
     ORTHORELIEF_PT_MainPanel,
 )
 
@@ -865,9 +762,8 @@ def register():
 
 
 def unregister():
-    global _preview_request_id, _adaptive_request_id
+    global _preview_request_id
     _preview_request_id += 1
-    _adaptive_request_id += 1
     for scene in bpy.data.scenes:
         settings = getattr(scene, "orthographic_relief_settings", None)
         if settings is not None and settings.preview_enabled:

@@ -18,6 +18,9 @@ from mathutils.bvhtree import BVHTree
 PROJECTION_AXES = {"X", "-X", "Y", "-Y", "Z", "-Z", "CAMERA"}
 BASE_SHAPES = {"SILHOUETTE", "RECTANGLE"}
 PREVIEW_OBJECT_NAME = "__Orthographic_Relief_Live_Preview__"
+DRAFT_COLOR_ATTRIBUTE = "DraftAngle"
+DRAFT_MATERIAL_NAME = "DraftAngle"
+DRAFT_SURFACE_GROUP = "ReliefSurface"
 
 
 def _projection_basis(
@@ -219,13 +222,16 @@ def _store_image(
         alpha=True,
         float_buffer=True,
     )
+    # The color space must be set before writing pixels: on Blender 5.3,
+    # changing it afterwards discards the generated pixel buffer and the
+    # saved PNG comes out empty (black).
+    image.colorspace_settings.name = "Non-Color"
     rgba = np.empty((height, width, 4), dtype=np.float32)
     rgba[:, :, 0] = values
     rgba[:, :, 1] = values
     rgba[:, :, 2] = values
     rgba[:, :, 3] = alpha
     image.pixels.foreach_set(rgba.ravel())
-    image.colorspace_settings.name = "Non-Color"
     image.use_fake_user = True
     image.update()
 
@@ -970,174 +976,253 @@ def quad_remesh_for_cad(
         raise
 
 
-def finalize_adaptive_quad_for_cad(
-    source_object: str,
-    output_object: str,
-    target_faces: int,
-    preserve_sharp: bool = True,
-    sharp_angle: float = 35.0,
-) -> Dict[str, Any]:
-    """Validate and annotate a ReQuad result, optionally unwelding creases."""
-    source = bpy.data.objects.get(source_object)
-    output = bpy.data.objects.get(output_object)
-    if source is None or source.type != "MESH":
-        raise ValueError("The adaptive-remesh source mesh is no longer available")
-    if output is None or output.type != "MESH":
-        raise ValueError("The adaptive-remesh output mesh is no longer available")
+# ---------------------------------------------------------------------------
+# Draft angle (mold release) visualization
+#
+# A height field can never contain a true undercut along its projection
+# direction, but shallow slopes still resist mold release. These helpers grade
+# every face by its draft angle relative to a pull direction and write the
+# grade into a corner color attribute so it can be inspected in the viewport
+# (and survives an OBJ round trip, like the rest of this add-on's output).
+# ---------------------------------------------------------------------------
 
-    split_edge_count = 0
-    if preserve_sharp:
-        threshold = math.radians(float(max(0.0, min(180.0, sharp_angle))))
-        split_mesh = bmesh.new()
-        try:
-            split_mesh.from_mesh(output.data)
-            relief_normal = source.get("relief_undercut_free_direction")
-            if relief_normal is not None and len(relief_normal) == 3:
-                world_normal = Vector(relief_normal).normalized()
-                normal_matrix = output.matrix_world.to_3x3().inverted().transposed()
+_DRAFT_COLORS = {
+    "OK": (0.15, 0.75, 0.25, 1.0),        # green: draft is sufficient
+    "NEAR": (0.95, 0.80, 0.10, 1.0),      # yellow: just above the threshold
+    "LOW": (0.90, 0.10, 0.10, 1.0),       # red: below the threshold
+    "UNDERCUT": (0.85, 0.10, 0.85, 1.0),  # magenta: negative draft
+    "EXCLUDED": (0.45, 0.45, 0.45, 1.0),  # gray: not analyzed
+}
 
-                def face_region(face):
-                    transformed = (normal_matrix @ face.normal).normalized()
-                    alignment = transformed.dot(world_normal)
-                    if alignment > 0.25:
-                        return "FRONT"
-                    if alignment < -0.25:
-                        return "BACK"
-                    return "WALL"
 
-                feature_edges = [
-                    edge
-                    for edge in split_mesh.edges
-                    if len(edge.link_faces) == 2
-                    and face_region(edge.link_faces[0])
-                    != face_region(edge.link_faces[1])
-                    and edge.calc_face_angle(0.0) >= threshold
-                ]
-            else:
-                feature_edges = [
-                    edge
-                    for edge in split_mesh.edges
-                    if len(edge.link_faces) == 2
-                    and edge.calc_face_angle(0.0) >= threshold
-                ]
-            split_edge_count = len(feature_edges)
-            if feature_edges:
-                bmesh.ops.split_edges(split_mesh, edges=feature_edges)
-                split_mesh.to_mesh(output.data)
-                output.data.update(calc_edges=True)
-        finally:
-            split_mesh.free()
+def _draft_category(
+    draft_degrees: float, threshold_degrees: float, near_margin_degrees: float
+) -> str:
+    if draft_degrees < 0.0:
+        return "UNDERCUT"
+    if draft_degrees < threshold_degrees:
+        return "LOW"
+    if draft_degrees < threshold_degrees + near_margin_degrees:
+        return "NEAR"
+    return "OK"
 
-    reference_vertices, reference_polygons = _evaluated_world_geometry(source)
-    reference_bvh = BVHTree.FromPolygons(
-        reference_vertices,
-        reference_polygons,
-        all_triangles=False,
-    )
 
-    check_mesh = bmesh.new()
+def _resolve_pull_direction(
+    target: bpy.types.Object, pull_direction: Optional[Tuple[float, float, float]]
+) -> Vector:
+    if pull_direction is None:
+        stored = target.get("relief_undercut_free_direction")
+        if stored is not None and len(stored) == 3:
+            pull_direction = tuple(float(value) for value in stored)
+        else:
+            pull_direction = (0.0, 0.0, 1.0)
+    direction = Vector(pull_direction)
+    if direction.length <= 1.0e-8:
+        raise ValueError("pull_direction must be a non-zero vector")
+    return direction.normalized()
+
+
+def _surface_vertex_indices(target: bpy.types.Object) -> Optional[set]:
+    """Vertex indices belonging to the relief surface group, if it exists."""
+    group = target.vertex_groups.get(DRAFT_SURFACE_GROUP)
+    if group is None:
+        return None
+    members = set()
+    for vertex in target.data.vertices:
+        for membership in vertex.groups:
+            if membership.group == group.index and membership.weight > 0.0:
+                members.add(vertex.index)
+                break
+    return members
+
+
+def _polygon_world_normals(
+    target: bpy.types.Object,
+) -> Tuple[list[Vector], bool]:
+    """World-space polygon normals, preferring the evaluated (modified) mesh.
+
+    Corrective Smooth only moves vertices, so the evaluated mesh keeps the
+    base mesh's polygon and loop layout and its normals describe the shape
+    that will actually be exported. If a modifier ever changes the layout,
+    fall back to the base mesh normals and report that in the second value.
+    """
+    mesh = target.data
+    normal_matrix = target.matrix_world.to_3x3().inverted().transposed()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = target.evaluated_get(depsgraph)
+    evaluated_mesh = evaluated.to_mesh()
     try:
-        check_mesh.from_mesh(output.data)
-        non_quad_face_count = sum(
-            1 for face in check_mesh.faces if len(face.verts) != 4
+        same_layout = len(evaluated_mesh.polygons) == len(mesh.polygons) and all(
+            len(evaluated_polygon.vertices) == len(polygon.vertices)
+            for evaluated_polygon, polygon in zip(evaluated_mesh.polygons, mesh.polygons)
         )
-        boundary_edge_count = sum(
-            1 for edge in check_mesh.edges if len(edge.link_faces) == 1
-        )
-        invalid_edge_count = sum(
-            1 for edge in check_mesh.edges if len(edge.link_faces) not in {1, 2}
-        )
-        isolated_vertex_count = sum(
-            1 for vertex in check_mesh.verts if not vertex.link_edges
-        )
+        source_mesh = evaluated_mesh if same_layout else mesh
+        normals = [
+            (normal_matrix @ polygon.normal).normalized()
+            for polygon in source_mesh.polygons
+        ]
+        return normals, same_layout
     finally:
-        check_mesh.free()
+        evaluated.to_mesh_clear()
 
-    distances: list[float] = []
-    if reference_bvh is not None:
-        matrix = output.matrix_world
-        for vertex in output.data.vertices:
-            nearest = reference_bvh.find_nearest(matrix @ vertex.co)
-            if nearest is not None:
-                distances.append(float(nearest[3]))
-    mean_deviation = float(sum(distances) / len(distances)) if distances else 0.0
-    max_deviation = float(max(distances)) if distances else 0.0
 
-    output_world_vertices = [
-        output.matrix_world @ vertex.co for vertex in output.data.vertices
-    ]
-    output_polygons = [tuple(polygon.vertices) for polygon in output.data.polygons]
-    output_bvh = BVHTree.FromPolygons(
-        output_world_vertices,
-        output_polygons,
-        all_triangles=False,
-    )
-    coverage_distances: list[float] = []
-    if output_bvh is not None:
-        sample_step = max(1, len(reference_vertices) // 50_000)
-        for vertex in reference_vertices[::sample_step]:
-            nearest = output_bvh.find_nearest(vertex)
-            if nearest is not None:
-                coverage_distances.append(float(nearest[3]))
-    coverage_distances.sort()
-    coverage_mean = (
-        float(sum(coverage_distances) / len(coverage_distances))
-        if coverage_distances
-        else 0.0
-    )
-    coverage_p95 = (
-        float(coverage_distances[int(0.95 * (len(coverage_distances) - 1))])
-        if coverage_distances
-        else 0.0
-    )
-    coverage_max = float(max(coverage_distances)) if coverage_distances else 0.0
+def _ensure_draft_material(mesh: bpy.types.Mesh) -> bpy.types.Material:
+    material = bpy.data.materials.get(DRAFT_MATERIAL_NAME)
+    if material is None:
+        material = bpy.data.materials.new(name=DRAFT_MATERIAL_NAME)
+    material.use_nodes = True
+    node_tree = material.node_tree
+    node_tree.nodes.clear()
+    output = node_tree.nodes.new("ShaderNodeOutputMaterial")
+    emission = node_tree.nodes.new("ShaderNodeEmission")
+    emission.inputs["Strength"].default_value = 1.0
+    vertex_color = node_tree.nodes.new("ShaderNodeVertexColor")
+    vertex_color.layer_name = DRAFT_COLOR_ATTRIBUTE
+    node_tree.links.new(vertex_color.outputs["Color"], emission.inputs["Color"])
+    node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    if material.name not in [
+        slot.name for slot in mesh.materials if slot is not None
+    ]:
+        mesh.materials.append(material)
+    return material
 
-    all_quads = bool(output.data.polygons) and non_quad_face_count == 0
-    subd_safe = (
-        all_quads
-        and invalid_edge_count == 0
-        and isolated_vertex_count == 0
-    )
-    closed_manifold = subd_safe and boundary_edge_count == 0
 
-    output["cad_quad_source"] = source.name
-    output["cad_quad_backend"] = "REQUAD_ADAPTIVE"
-    output["cad_quad_target_faces"] = int(target_faces)
-    output["cad_quad_all_quads"] = all_quads
-    output["cad_quad_subd_safe"] = subd_safe
-    output["cad_quad_closed_manifold"] = closed_manifold
-    output["cad_quad_manifold"] = closed_manifold
-    output["cad_quad_boundary_edges"] = boundary_edge_count
-    output["cad_quad_invalid_edges"] = invalid_edge_count
-    output["cad_quad_isolated_vertices"] = isolated_vertex_count
-    output["cad_quad_non_quad_faces"] = non_quad_face_count
-    output["cad_quad_feature_edges_split"] = split_edge_count
-    output["cad_quad_preserved_sharp"] = bool(preserve_sharp)
-    output["cad_quad_mean_deviation"] = mean_deviation
-    output["cad_quad_max_deviation"] = max_deviation
-    output["cad_quad_coverage_mean"] = coverage_mean
-    output["cad_quad_coverage_p95"] = coverage_p95
-    output["cad_quad_coverage_max"] = coverage_max
+def apply_draft_angle_colors(
+    target_object: Optional[str] = None,
+    pull_direction: Optional[Tuple[float, float, float]] = None,
+    threshold_degrees: float = 3.0,
+    near_margin_degrees: float = 2.0,
+    exclude_side_walls: bool = True,
+) -> Dict[str, Any]:
+    """Color-code a relief mesh by draft angle relative to the pull direction.
+
+    The draft angle of a face is 90 degrees minus the angle between its
+    normal and the pull direction: a face facing the pull direction has 90
+    degrees of draft, a wall parallel to it has 0, and a face tilted away
+    (an undercut relative to that direction) is negative. Colors are written
+    to a corner-domain ``DraftAngle`` color attribute and shown through a
+    dedicated emission material. Faces outside the ``ReliefSurface`` vertex
+    group (side walls and the back) can be excluded, since silhouette walls
+    are parallel to the pull direction by construction.
+    """
+    target = (
+        bpy.data.objects.get(target_object)
+        if target_object
+        else bpy.context.active_object
+    )
+    if target is None:
+        raise ValueError("No target object was specified and there is no active object")
+    if target.type != "MESH":
+        raise TypeError(f"Target object {target.name!r} is not a mesh")
+
+    threshold_degrees = float(max(0.0, min(90.0, threshold_degrees)))
+    near_margin_degrees = float(max(0.0, min(90.0, near_margin_degrees)))
+    pull = _resolve_pull_direction(target, pull_direction)
+    mesh = target.data
+    normals, used_evaluated = _polygon_world_normals(target)
+    surface_vertices = _surface_vertex_indices(target) if exclude_side_walls else None
+
+    existing = mesh.color_attributes.get(DRAFT_COLOR_ATTRIBUTE)
+    if existing is not None:
+        mesh.color_attributes.remove(existing)
+    attribute = mesh.color_attributes.new(
+        name=DRAFT_COLOR_ATTRIBUTE, type="FLOAT_COLOR", domain="CORNER"
+    )
+
+    loop_colors = np.empty(len(mesh.loops) * 4, dtype=np.float32)
+    counts = {category: 0 for category in _DRAFT_COLORS}
+    analyzed_drafts: list[float] = []
+    for polygon, normal in zip(mesh.polygons, normals):
+        is_surface = surface_vertices is None or all(
+            vertex_index in surface_vertices for vertex_index in polygon.vertices
+        )
+        if is_surface:
+            alignment = max(-1.0, min(1.0, float(normal.dot(pull))))
+            draft_degrees = math.degrees(math.asin(alignment))
+            category = _draft_category(
+                draft_degrees, threshold_degrees, near_margin_degrees
+            )
+            analyzed_drafts.append(draft_degrees)
+        else:
+            category = "EXCLUDED"
+        counts[category] += 1
+        color = _DRAFT_COLORS[category]
+        for loop_index in polygon.loop_indices:
+            loop_colors[loop_index * 4 : loop_index * 4 + 4] = color
+    attribute.data.foreach_set("color", loop_colors)
+    try:
+        mesh.color_attributes.active_color = attribute
+    except (AttributeError, TypeError):
+        # Older/newer API variants expose the active color differently; the
+        # display material references the attribute by name either way.
+        pass
+    mesh.update()
+
+    material = _ensure_draft_material(mesh)
+
+    target["draft_angle_threshold"] = threshold_degrees
+    target["draft_angle_near_margin"] = near_margin_degrees
+    target["draft_angle_pull_direction"] = tuple(pull)
+    target["draft_angle_exclude_side_walls"] = bool(exclude_side_walls)
+    for category, count in counts.items():
+        target[f"draft_angle_faces_{category.lower()}"] = count
+    if analyzed_drafts:
+        target["draft_angle_min_degrees"] = min(analyzed_drafts)
+        target["draft_angle_max_degrees"] = max(analyzed_drafts)
 
     return {
-        "object_name": output.name,
-        "source_object": source.name,
-        "target_face_count": int(target_faces),
-        "face_count": len(output.data.polygons),
-        "vertex_count": len(output.data.vertices),
-        "all_quads": all_quads,
-        "subd_safe": subd_safe,
-        "closed_manifold": closed_manifold,
-        "boundary_edge_count": boundary_edge_count,
-        "invalid_edge_count": invalid_edge_count,
-        "isolated_vertex_count": isolated_vertex_count,
-        "non_quad_face_count": non_quad_face_count,
-        "split_edge_count": split_edge_count,
-        "mean_deviation": mean_deviation,
-        "max_deviation": max_deviation,
-        "coverage_mean": coverage_mean,
-        "coverage_p95": coverage_p95,
-        "coverage_max": coverage_max,
-        "preserved_sharp": bool(preserve_sharp),
-        "backend": "REQUAD_ADAPTIVE",
+        "object_name": target.name,
+        "attribute": DRAFT_COLOR_ATTRIBUTE,
+        "material": material.name,
+        "pull_direction": tuple(pull),
+        "threshold_degrees": threshold_degrees,
+        "near_margin_degrees": near_margin_degrees,
+        "exclude_side_walls": bool(exclude_side_walls),
+        "used_evaluated_mesh": used_evaluated,
+        "face_count": len(mesh.polygons),
+        "counts": counts,
+        "min_draft_degrees": min(analyzed_drafts) if analyzed_drafts else None,
+        "max_draft_degrees": max(analyzed_drafts) if analyzed_drafts else None,
+    }
+
+
+def clear_draft_angle_colors(
+    target_object: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Remove the draft-angle color attribute and display material."""
+    target = (
+        bpy.data.objects.get(target_object)
+        if target_object
+        else bpy.context.active_object
+    )
+    if target is None:
+        raise ValueError("No target object was specified and there is no active object")
+    if target.type != "MESH":
+        raise TypeError(f"Target object {target.name!r} is not a mesh")
+
+    mesh = target.data
+    removed_attribute = False
+    attribute = mesh.color_attributes.get(DRAFT_COLOR_ATTRIBUTE)
+    if attribute is not None:
+        mesh.color_attributes.remove(attribute)
+        removed_attribute = True
+
+    removed_material = False
+    for index, slot in enumerate(list(mesh.materials)):
+        if slot is not None and slot.name == DRAFT_MATERIAL_NAME:
+            mesh.materials.pop(index=index)
+            removed_material = True
+            break
+    material = bpy.data.materials.get(DRAFT_MATERIAL_NAME)
+    if material is not None and material.users == 0:
+        bpy.data.materials.remove(material)
+
+    for key in list(target.keys()):
+        if key.startswith("draft_angle_"):
+            del target[key]
+
+    return {
+        "object_name": target.name,
+        "removed_attribute": removed_attribute,
+        "removed_material": removed_material,
     }

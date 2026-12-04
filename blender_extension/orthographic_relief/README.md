@@ -41,17 +41,29 @@ refresh automatically after a 0.2 second debounce. The source object is restored
 when preview stops or the final relief is generated. Blur radius is scaled to
 approximate the final resolution's world-space appearance.
 
+## Draft angle visualization
+
+The **Draft Angle (Mold Release)** box grades the active mesh for molding.
+Press **Apply Colors** to compute each face's draft angle relative to the pull
+direction and write it into a corner color attribute named `DraftAngle`, shown
+through a dedicated emission material: green means the draft is sufficient,
+yellow is borderline, red is below the minimum, and magenta is a negative
+(undercut) draft. The pull direction defaults to the direction stored when the
+relief was generated (+Z unless another projection was used) and can be
+overridden per axis. The minimum draft defaults to 3 degrees. Side walls and
+the back can be excluded (shown gray), which is recommended for silhouette
+reliefs because their walls are parallel to the pull direction by
+construction. Normals are taken from the evaluated mesh, so the grading
+matches the shape after Corrective Smooth. Press **Clear** to remove the
+attribute and material.
+
 ## CAD / Rhino quad copy
 
-Select a relief and press **Create Adaptive CAD Quad Copy** to bake its evaluated
+Select a relief and press **Create Native CAD Quad Copy** to bake its evaluated
 modifiers and rebuild a lower-density, all-quad duplicate. The original object is
-not changed.
-
-**Adaptive Detail (ReQuad)** is the default backend when the separately installed
-[ReQuad extension](https://github.com/mlstr0m/requad/releases/latest) is enabled.
-It uses QuadWild bi-MDF, places smaller quads on curved detail, supports red/cyan
-color-attribute density painting, and re-projects relaxed vertices to the source.
-The bundled **Blender QuadriFlow** backend remains available without dependencies.
+not changed. The only backend is Blender's bundled QuadriFlow; the optional
+ReQuad "Adaptive Detail" backend present in 1.4.0 was removed in 1.5.0 because
+remeshing is done downstream in Rhinoceros.
 
 **Preserve Sharp Edges** is enabled by default. Sharp transitions around the
 relief, side wall, and back may become intentional unwelded boundary seams. These
@@ -67,8 +79,7 @@ the quad mesh.
 
 This extension has no MCP integration, network listener, telemetry, or background
 service. Work starts only after the user starts Live Preview or presses a generate
-button. The optional ReQuad backend launches ReQuad's separately installed local
-engine and does not add network access. File permission is declared solely because
+button. File permission is declared solely because
 the optional PNG export writes depth images to disk.
 
 ## License

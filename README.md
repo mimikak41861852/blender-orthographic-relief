@@ -6,7 +6,7 @@
 
 Blender 5.2.3 LTS には、MCP・ソケット・ネットワーク機能を含まない手動操作専用Extensionを用意しています。
 
-- 配布ZIP: [`dist/orthographic_relief-1.4.0.zip`](dist/orthographic_relief-1.4.0.zip)
+- 配布ZIP: [`dist/orthographic_relief-1.5.0.zip`](dist/orthographic_relief-1.5.0.zip)
 - ソース: [`blender_extension/orthographic_relief`](blender_extension/orthographic_relief)
 - 配布・インストール手順: [`DISTRIBUTION.md`](DISTRIBUTION.md)
 
@@ -20,6 +20,10 @@ Blender 5.2.3では `N` パネル → `Relief` → `Generate Relief` から操�
 
 バージョン1.4.0では `Start Live Preview` を追加しました。既定では128サンプルの軽量な仮レリーフを作り、`Margin`、`Gaussian Blur`、`Depth Gamma`、`Minimum Height`、厚みや高さを変更してから0.2秒後に自動更新します。元メッシュはプレビュー中だけ非表示になり、`Stop`または本生成で自動的に復元されます。最終解像度とプレビュー解像度が異なっても、ブラーの物理的な見え方が近くなるよう半径を換算します。
 
+## ドラフト角度（抜き勾配）の可視化
+
+バージョン1.5.0では `Draft Angle (Mold Release)` を追加しました。生成したレリーフ（または任意のアクティブメッシュ）に対して、型抜き方向に対する各面のドラフト角を計算し、面コーナーのカラー属性 `DraftAngle` へ色分けして書き込みます。緑=十分、黄=閾値すれすれ、赤=閾値未満、マゼンタ=マイナス勾配（アンダーカット方向）です。抜き方向は生成時の投影方向（既定では+Z）を既定とし、軸指定への切り替え、最小ドラフト角（既定3°）、境界帯の幅、側壁・背面の除外（`ReliefSurface` グループ外をグレー表示）を設定できます。解析は Corrective Smooth 適用後の評価済みメッシュの法線で行うため、表示と実形状が一致します。あわせて、保存される深度／ブラー PNG が空になる不具合（色空間設定の順序）を修正しました。
+
 ## Rhino / STEP向けCADクワッドコピー
 
 `Create CAD Quad Copy` は元オブジェクトを変更せず、Corrective Smoothなどの評価済みモディファイアーを焼き込んだ全四角形の複製を作ります。
@@ -27,6 +31,8 @@ Blender 5.2.3では `N` パネル → `Relief` → `Generate Relief` から操�
 バージョン1.4.0では、標準QuadriFlowに加えて、オープンソースの [ReQuad / QuadWild bi-MDF](https://github.com/mlstr0m/requad) を使う `Adaptive Detail` バックエンドを既定にしました。曲率の高い細部へ小さいクワッドを集め、平坦部を粗くします。`Detail Adaptivity`で自動配分の強さを変更でき、`Use Density Paint`を有効にするとアクティブなカラー属性の赤を高密度、シアンを低密度として追加指定できます。ReQuadがない環境では従来の `Blender QuadriFlow`へ切り替えられます。
 
 合成微細レリーフを約5,000クワッドへ変換した試験では、細部領域の平均偏差が標準QuadriFlowの0.00460からAdaptive 100%の0.00219へ減り、約52%改善しました。結果はいずれも全フェースがクワッドで、不正な分岐エッジは0でした。
+
+**バージョン1.5.0で `Adaptive Detail`（ReQuad）バックエンドは削除しました。** リメッシュは後工程のRhinocerosで行う運用のため、バックエンドはBlender内蔵QuadriFlow（`Create Native CAD Quad Copy`）のみになりました。ReQuad拡張は不要で、未導入環境でもパネルはそのまま動作します。
 
 `Preserve Sharp Edges` は既定で有効です。レリーフ面と壁・背面の鋭い境界は、意図的にアンウェルドされた開放シームとして残る場合があります。これは不具合扱いにせず、Rhinoの `ToSubD` で `MeshCreases=Yes` を使ってクリースへ変換するための出力です。完全に閉じたメッシュを優先する場合は `Preserve Sharp Edges` を無効にします。
 

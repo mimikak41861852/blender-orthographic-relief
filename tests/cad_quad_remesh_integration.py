@@ -60,7 +60,6 @@ def main():
         assert relief.modifiers.get("Relief Corrective Smooth") is not None
 
         settings.quad_target_faces = 1500
-        settings.quad_backend = "QUADRIFLOW_NATIVE"
         settings.quad_apply_modifiers = True
         settings.quad_preserve_sharp = True
         settings.quad_preserve_boundary = False

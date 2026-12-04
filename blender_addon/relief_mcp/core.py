@@ -218,13 +218,16 @@ def _store_image(
         alpha=True,
         float_buffer=True,
     )
+    # The color space must be set before writing pixels: on Blender 5.3,
+    # changing it afterwards discards the generated pixel buffer and the
+    # saved PNG comes out empty (black).
+    image.colorspace_settings.name = "Non-Color"
     rgba = np.empty((height, width, 4), dtype=np.float32)
     rgba[:, :, 0] = values
     rgba[:, :, 1] = values
     rgba[:, :, 2] = values
     rgba[:, :, 3] = alpha
     image.pixels.foreach_set(rgba.ravel())
-    image.colorspace_settings.name = "Non-Color"
     image.use_fake_user = True
     image.update()
 
