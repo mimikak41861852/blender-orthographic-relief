@@ -13,13 +13,14 @@ from typing import Any, Dict, Optional
 import bpy
 from bpy.props import EnumProperty, FloatProperty, IntProperty, PointerProperty
 
+from . import pl_cut
 from .core import generate_relief
 
 
 bl_info = {
     "name": "Relief MCP",
     "author": "OpenAI Codex",
-    "version": (1, 0, 0),
+    "version": (1, 6, 0),
     "blender": (3, 6, 0),
     "location": "3D View > Sidebar > Relief MCP",
     "description": "Create undercut-free orthographic reliefs and expose them over MCP",
@@ -286,6 +287,8 @@ class RELIEF_PT_Panel(bpy.types.Panel):
         layout.prop(settings, "smooth_iterations")
         layout.operator("object.generate_orthographic_relief", icon="MOD_DISPLACE")
         layout.separator()
+        pl_cut.draw_panel(layout, context)
+
         running = bool(_SERVER and _SERVER.running)
         layout.label(
             text=f"MCP bridge: {'running' if running else 'stopped'} ({DEFAULT_PORT})"
@@ -306,6 +309,7 @@ CLASSES = (
 
 
 def register():
+    pl_cut.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.relief_mcp_settings = PointerProperty(type=RELIEF_PG_Settings)
@@ -315,6 +319,7 @@ def register():
 
 
 def unregister():
+    pl_cut.unregister()
     stop_server()
     if bpy.app.timers.is_registered(_process_commands):
         bpy.app.timers.unregister(_process_commands)

@@ -6,7 +6,7 @@
 
 Blender 5.2.3 LTS には、MCP・ソケット・ネットワーク機能を含まない手動操作専用Extensionを用意しています。
 
-- 配布ZIP: [`dist/orthographic_relief-1.5.0.zip`](dist/orthographic_relief-1.5.0.zip)
+- 配布ZIP: [`dist/orthographic_relief-1.6.0.zip`](dist/orthographic_relief-1.6.0.zip)
 - ソース: [`blender_extension/orthographic_relief`](blender_extension/orthographic_relief)
 - 配布・インストール手順: [`DISTRIBUTION.md`](DISTRIBUTION.md)
 
@@ -21,6 +21,8 @@ Blender 5.2.3では `N` パネル → `Relief` → `Generate Relief` から操�
 バージョン1.4.0では `Start Live Preview` を追加しました。既定では128サンプルの軽量な仮レリーフを作り、`Margin`、`Gaussian Blur`、`Depth Gamma`、`Minimum Height`、厚みや高さを変更してから0.2秒後に自動更新します。元メッシュはプレビュー中だけ非表示になり、`Stop`または本生成で自動的に復元されます。最終解像度とプレビュー解像度が異なっても、ブラーの物理的な見え方が近くなるよう半径を換算します。
 
 ## ドラフト角度（抜き勾配）の可視化
+
+**PL Cut & Export**（1.6.0）は、レリーフまたはアクティブメッシュをワールド Z の PL 平面で切り、開いた境界を保ったコピーを Rhino 向け OBJ に書き出します。ボクセルリメッシュは切断前に実行され、既定サイズは 0.005 Blender 単位です。操作手順は[配布ガイド](DISTRIBUTION.md#pl-cut--export)を参照してください。
 
 バージョン1.5.0では `Draft Angle (Mold Release)` を追加しました。生成したレリーフ（または任意のアクティブメッシュ）に対して、型抜き方向に対する各面のドラフト角を計算し、面コーナーのカラー属性 `DraftAngle` へ色分けして書き込みます。緑=十分、黄=閾値すれすれ、赤=閾値未満、マゼンタ=マイナス勾配（アンダーカット方向）です。抜き方向は生成時の投影方向（既定では+Z）を既定とし、軸指定への切り替え、最小ドラフト角（既定3°）、境界帯の幅、側壁・背面の除外（`ReliefSurface` グループ外をグレー表示）を設定できます。解析は Corrective Smooth 適用後の評価済みメッシュの法線で行うため、表示と実形状が一致します。あわせて、保存される深度／ブラー PNG が空になる不具合（色空間設定の順序）を修正しました。
 

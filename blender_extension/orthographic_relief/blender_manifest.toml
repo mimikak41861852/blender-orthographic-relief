@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "orthographic_relief"
-version = "1.5.0"
+version = "1.6.0"
 name = "Orthographic Relief"
 tagline = "Create undercut-free relief meshes from orthographic depth"
 maintainer = "Orthographic Relief Maintainers"
@@ -11,7 +11,7 @@ blender_version_min = "5.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Save generated depth and blurred height images"
+files = "Save generated images and PL Cut OBJ files"
 
 [build]
 paths_exclude_pattern = [

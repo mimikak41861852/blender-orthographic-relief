@@ -18,6 +18,7 @@ from bpy.props import (
     StringProperty,
 )
 
+from . import pl_cut
 from .core import (
     PREVIEW_OBJECT_NAME,
     apply_draft_angle_colors,
@@ -698,6 +699,8 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         )
         layout.label(text="Undercut-free along the selected view direction", icon="INFO")
 
+        pl_cut.draw_panel(layout, context)
+
         draft_box = layout.box()
         draft_box.label(text="Draft Angle (Mold Release)", icon="COLOR")
         draft_box.prop(settings, "draft_pull_axis")
@@ -754,6 +757,7 @@ CLASSES = (
 
 
 def register():
+    pl_cut.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.orthographic_relief_settings = PointerProperty(
@@ -762,6 +766,7 @@ def register():
 
 
 def unregister():
+    pl_cut.unregister()
     global _preview_request_id
     _preview_request_id += 1
     for scene in bpy.data.scenes:

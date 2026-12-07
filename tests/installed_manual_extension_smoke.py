@@ -1,5 +1,8 @@
 """Run against normal Blender preferences to verify the installed extension."""
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import bpy
 
 
@@ -30,6 +33,18 @@ status = bpy.ops.object.generate_orthographic_relief()
 assert status == {"FINISHED"}
 result = bpy.data.objects["InstalledExtensionRelief"]
 assert result["relief_projection_is_height_field"] is True
+
+with TemporaryDirectory() as directory:
+    pl = bpy.context.scene.orthographic_relief_pl_settings
+    pl.directory = directory
+    pl.voxel_remesh = False
+    pl.z = min((result.matrix_world @ vertex.co).z for vertex in result.data.vertices)
+    pl.z += settings.base_thickness / 2
+    assert bpy.ops.object.orthorelief_pl_cut_export() == {"FINISHED"}
+    front = bpy.context.active_object
+    assert front["pl_cut_loop_count"] == 1
+    assert (Path(directory) / f"{result.name}_front.obj").is_file()
+    assert (Path(directory) / f"{result.name}_pl_loop.obj").is_file()
 
 print(
     "INSTALLED_MANUAL_EXTENSION_OK",

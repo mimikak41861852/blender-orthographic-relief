@@ -10,7 +10,7 @@ Covers two things:
   exclusion toggle is off, in which case they grade as insufficient draft.
 
 Run: blender --background --python tests/draft_angle_integration.py
-Artifacts are written to the relief-review impl folder when it exists.
+Set RELIEF_TEST_ARTIFACTS to retain artifacts in a chosen directory.
 """
 
 import hashlib
@@ -19,6 +19,7 @@ import math
 import os
 import pathlib
 import sys
+import tempfile
 
 import bpy
 import numpy as np
@@ -31,10 +32,7 @@ import orthographic_relief  # noqa: E402
 from orthographic_relief import core  # noqa: E402
 
 
-ARTIFACTS = pathlib.Path(
-    os.path.expanduser("~/workspace/your_files/blender-test/relief-review/impl")
-)
-ARTIFACTS.mkdir(parents=True, exist_ok=True)
+ARTIFACTS = None
 
 CATEGORY_COLORS = {
     "OK": (0.15, 0.75, 0.25),
@@ -224,4 +222,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as temporary:
+        ARTIFACTS = pathlib.Path(os.environ.get("RELIEF_TEST_ARTIFACTS", temporary))
+        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        main()
