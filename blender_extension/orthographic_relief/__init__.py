@@ -19,6 +19,7 @@ from bpy.props import (
 )
 
 from . import pl_cut
+from .normal_detail import NormalDetailSettings
 from .core import (
     PREVIEW_OBJECT_NAME,
     apply_draft_angle_colors,
@@ -41,6 +42,23 @@ def _select_preview(preview) -> None:
     bpy.context.view_layer.objects.active = preview
 
 
+def _normal_detail_parameters(settings, scene):
+    if not settings.normal_detail_enabled:
+        return None
+    mm_per_unit = float(scene.unit_settings.scale_length) * 1000.0
+    return NormalDetailSettings(settings.normal_base_blur, settings.normal_height,
+                                mm_per_unit, settings.normal_image,
+                                settings.normal_flip_green)
+
+
+def _curve_fit_parameters(settings):
+    if not settings.curve_fit or settings.normal_detail_enabled:
+        return None
+    return (settings.curve_center_u, settings.curve_center_v,
+            settings.curve_radius_u, settings.curve_radius_v,
+            settings.curve_strength, settings.curve_limit / 100.0)
+
+
 def _refresh_preview_scene(scene):
     settings = scene.orthographic_relief_settings
     source = bpy.data.objects.get(settings.preview_source)
@@ -61,6 +79,8 @@ def _refresh_preview_scene(scene):
         edge_smooth_radius=settings.edge_smooth_radius,
         edge_smooth_threshold=settings.edge_smooth_threshold / 100.0,
         edge_smooth_strength=settings.edge_smooth_strength,
+        curve_fit=_curve_fit_parameters(settings),
+        normal_detail=_normal_detail_parameters(settings, scene),
         depth_gamma=settings.depth_gamma,
         minimum_height=settings.minimum_height,
         corrective_smooth_factor=settings.smooth_factor,
@@ -236,6 +256,56 @@ class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
         description="Blend the smoothed height with the original",
         default=0.7, min=0.0, max=1.0, subtype="FACTOR",
         update=_preview_setting_changed,
+    )
+    normal_detail_enabled: BoolProperty(
+        name="Blur + Normal Detail",
+        description="Smooth the base and turn the source's tangent normal texture into real Z detail",
+        default=False, update=_preview_setting_changed,
+    )
+    normal_base_blur: FloatProperty(
+        name="Base Blur (mm)", description="Gaussian radius on the projected source plane; in mm using the scene Unit Scale",
+        default=.34, min=0, max=.8, precision=3, update=_preview_setting_changed,
+    )
+    normal_height: FloatProperty(
+        name="Normal Height (mm)", description="Maximum displacement due to the normal map; in mm using the scene Unit Scale",
+        default=.045, min=0, max=.10, precision=3, update=_preview_setting_changed,
+    )
+    normal_image: PointerProperty(
+        name="Normal Map", description="Single non-color tangent normal image matching the source's active UV map",
+        type=bpy.types.Image, update=_preview_setting_changed,
+    )
+    normal_flip_green: BoolProperty(
+        name="DirectX (Flip Green)", description="Invert the normal map's green channel for DirectX textures",
+        default=False, update=_preview_setting_changed,
+    )
+    curve_fit: BoolProperty(
+        name="Local Surface Fit (Experimental)",
+        description="Rebuild a smooth patch inside a selected ellipse without moving the outline; exports a linear 16-bit PNG when Save Images is on",
+        default=False, update=_preview_setting_changed,
+    )
+    curve_center_u: FloatProperty(
+        name="Center U", description="Horizontal center in the padded depth image, from the left",
+        default=.5, min=0, max=1, precision=3, update=_preview_setting_changed,
+    )
+    curve_center_v: FloatProperty(
+        name="Center V", description="Vertical center in the padded depth image, from the bottom",
+        default=.5, min=0, max=1, precision=3, update=_preview_setting_changed,
+    )
+    curve_radius_u: FloatProperty(
+        name="Radius U", description="Horizontal radius as a fraction of image width",
+        default=.32, min=.01, max=.5, precision=3, update=_preview_setting_changed,
+    )
+    curve_radius_v: FloatProperty(
+        name="Radius V", description="Vertical radius as a fraction of image height",
+        default=.32, min=.01, max=.5, precision=3, update=_preview_setting_changed,
+    )
+    curve_strength: FloatProperty(
+        name="Fit Strength", default=1.0, min=0, max=1, subtype="FACTOR",
+        update=_preview_setting_changed,
+    )
+    curve_limit: FloatProperty(
+        name="Max Change (% Height)", description="Limit how far the fitted height can move",
+        default=5.0, min=.1, max=100, soft_max=15, update=_preview_setting_changed,
     )
     depth_gamma: FloatProperty(
         name="Depth Gamma",
@@ -495,6 +565,8 @@ class ORTHORELIEF_OT_Generate(bpy.types.Operator):
                 edge_smooth_radius=settings.edge_smooth_radius,
                 edge_smooth_threshold=settings.edge_smooth_threshold / 100.0,
                 edge_smooth_strength=settings.edge_smooth_strength,
+                curve_fit=_curve_fit_parameters(settings),
+                normal_detail=_normal_detail_parameters(settings, context.scene),
                 depth_gamma=settings.depth_gamma,
                 minimum_height=settings.minimum_height,
                 corrective_smooth_factor=settings.smooth_factor,
@@ -680,15 +752,40 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         if settings.resolution > 768:
             image_box.label(text="High memory usage; generation may take time", icon="ERROR")
         image_box.prop(settings, "margin")
-        image_box.prop(settings, "edge_smooth")
-        if settings.edge_smooth:
+        detail = layout.box()
+        detail.prop(settings, "normal_detail_enabled")
+        if settings.normal_detail_enabled:
+            detail.template_ID(settings, "normal_image", open="image.open")
+            detail.prop(settings, "normal_base_blur", slider=True)
+            detail.prop(settings, "normal_height", slider=True)
+            detail.prop(settings, "normal_flip_green")
+            detail.label(text="mm follow the scene Unit Scale")
+            if not settings.normal_image:
+                detail.label(text="No normal image: blur only", icon="INFO")
+        if not settings.normal_detail_enabled:
+            image_box.prop(settings, "edge_smooth")
+        if settings.edge_smooth and not settings.normal_detail_enabled:
             image_box.prop(settings, "edge_smooth_radius")
             image_box.prop(settings, "edge_smooth_threshold")
             image_box.prop(settings, "edge_smooth_strength")
-        else:
+        elif not settings.curve_fit and not settings.normal_detail_enabled:
             image_box.prop(settings, "blur_radius")
         image_box.prop(settings, "depth_gamma")
         image_box.prop(settings, "minimum_height")
+
+        if not settings.normal_detail_enabled:
+            fit_box = layout.box()
+            fit_box.prop(settings, "curve_fit")
+        if settings.curve_fit and not settings.normal_detail_enabled:
+            fit_box.label(text="Keep the ellipse inside the silhouette and away from detail")
+            row = fit_box.row(align=True)
+            row.prop(settings, "curve_center_u")
+            row.prop(settings, "curve_center_v")
+            row = fit_box.row(align=True)
+            row.prop(settings, "curve_radius_u")
+            row.prop(settings, "curve_radius_v")
+            fit_box.prop(settings, "curve_strength")
+            fit_box.prop(settings, "curve_limit")
 
         preview_box = layout.box()
         preview_box.label(text="Live 3D Preview", icon="HIDE_OFF")
@@ -714,7 +811,7 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
                 text="Start Live Preview",
                 icon="PLAY",
             )
-        if settings.edge_smooth:
+        if settings.edge_smooth or settings.curve_fit or settings.normal_detail_enabled:
             preview_box.label(text="Check fine details at final resolution", icon="INFO")
         else:
             preview_box.label(text="Margin / Blur / Gamma update after 0.2 s", icon="INFO")
@@ -724,7 +821,7 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         geometry_box.prop(settings, "base_shape")
         geometry_box.prop(settings, "relief_height")
         geometry_box.prop(settings, "base_thickness")
-        if not settings.edge_smooth:
+        if not settings.edge_smooth and not settings.curve_fit and not settings.normal_detail_enabled:
             geometry_box.prop(settings, "smooth_factor")
             geometry_box.prop(settings, "smooth_iterations")
 

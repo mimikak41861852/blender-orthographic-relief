@@ -14,6 +14,9 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .surface_fit import fit_surface, write_linear_png16
+from .normal_detail import NormalDetailSettings, reconstruct
+
 
 PROJECTION_AXES = {"X", "-X", "Y", "-Y", "Z", "-Z", "CAMERA"}
 BASE_SHAPES = {"SILHOUETTE", "RECTANGLE"}
@@ -151,6 +154,9 @@ def _capture_height_field(
     edge_smooth_radius: float = 1.5,
     edge_smooth_threshold: float = 0.04,
     edge_smooth_strength: float = 0.7,
+    curve_fit: Optional[Tuple[float, float, float, float, float, float]] = None,
+    normal_detail: Optional[NormalDetailSettings] = None,
+    normal_relief_height: float = 1.0,
 ) -> Dict[str, Any]:
     vertices, polygons = _evaluated_world_geometry(source)
     bvh = BVHTree.FromPolygons(vertices, polygons, all_triangles=False)
@@ -233,7 +239,13 @@ def _capture_height_field(
         (1.0 - minimum_height)
         * np.power(raw_height[mask > 0.5], depth_gamma)
     )
-    if edge_smooth:
+    if normal_detail is not None:
+        blurred_height = reconstruct(
+            raw_height, mask, source, right, up, ray_direction,
+            u_values, v_values, normal_relief_height, normal_detail,
+        )
+        blurred_mask = mask.copy()
+    elif edge_smooth:
         blurred_height = _smooth_height_preserving_edges(
             raw_height,
             mask,
@@ -242,12 +254,20 @@ def _capture_height_field(
             min(1.0, max(0.0, float(edge_smooth_strength))),
         )
         blurred_mask = mask.copy()
+    elif curve_fit is not None:
+        blurred_height = raw_height.copy()
+        blurred_mask = mask.copy()
     else:
         blurred_height = np.clip(_gaussian_blur(raw_height, blur_radius), 0.0, 1.0)
         blurred_mask = np.clip(_gaussian_blur(mask, blur_radius), 0.0, 1.0)
 
+    if curve_fit is not None and normal_detail is None:
+        blurred_height = fit_surface(blurred_height, mask, *curve_fit)
+
     return {
         "raw_height": raw_height,
+        "curve_fit": curve_fit is not None and normal_detail is None,
+        "normal_detail": normal_detail is not None,
         "edge_smooth": edge_smooth,
         "height": blurred_height,
         "mask": mask,
@@ -386,6 +406,7 @@ def _build_silhouette_geometry(
     up: Vector,
     normal: Vector,
     base_thickness: float,
+    seal_diagonal_corners: bool = False,
 ) -> tuple[list[tuple[float, float, float]], list[tuple[int, ...]], list[int], int]:
     """Build a closed solid from grid cells touching the projected source mask."""
     resolution_y, resolution_x = heights.shape
@@ -396,6 +417,17 @@ def _build_silhouette_geometry(
         | occupied_samples[1:, :-1]
         | occupied_samples[1:, 1:]
     )
+    if seal_diagonal_corners:
+        for _ in range(32):
+            a,b,c,d = active_cells[:-1,:-1],active_cells[:-1,1:],active_cells[1:,:-1],active_cells[1:,1:]
+            first = a & d & ~b & ~c
+            second = b & c & ~a & ~d
+            if not (first.any() or second.any()):
+                break
+            b[first] = True
+            a[second] = True
+        else:
+            raise ValueError("Could not close a diagonal silhouette; use Rectangle base or a higher resolution")
     if not bool(active_cells.any()):
         raise RuntimeError("The projected silhouette is too small for this resolution")
 
@@ -552,6 +584,7 @@ def _build_relief_mesh(
                 up=up,
                 normal=normal,
                 base_thickness=base_thickness,
+                seal_diagonal_corners=bool(field.get("normal_detail", False)),
             )
         )
     else:
@@ -596,11 +629,13 @@ def _build_relief_mesh(
     # makes the requested modifier contribute an actual, gentle surface pass.
     modifier.use_only_smooth = True
 
-    if field["edge_smooth"]:
+    if field["edge_smooth"] or field.get("curve_fit", False) or field.get("normal_detail", False):
         # A 3D smoothing pass can change projected XY coordinates. Keep it
         # out of this mode while preserving the original mode and controls.
         relief.modifiers.remove(modifier)
 
+    relief["relief_normal_detail"] = bool(field.get("normal_detail", False))
+    relief["relief_curve_fit"] = bool(field.get("curve_fit", False))
     relief["relief_edge_smooth"] = bool(field["edge_smooth"])
     relief["relief_source"] = source.name
     relief["relief_projection_is_height_field"] = True
@@ -631,6 +666,8 @@ def generate_relief(
     edge_smooth_radius: float = 1.5,
     edge_smooth_threshold: float = 0.04,
     edge_smooth_strength: float = 0.7,
+    curve_fit: Optional[Tuple[float, float, float, float, float, float]] = None,
+    normal_detail: Optional[NormalDetailSettings] = None,
 ) -> Dict[str, Any]:
     """Create an undercut-free relief from the front-most orthographic depth image."""
     resolution_x = int(max(8, min(1024, resolution_x)))
@@ -675,6 +712,9 @@ def generate_relief(
         edge_smooth_radius=edge_smooth_radius,
         edge_smooth_threshold=edge_smooth_threshold,
         edge_smooth_strength=edge_smooth_strength,
+        curve_fit=curve_fit,
+        normal_detail=normal_detail,
+        normal_relief_height=float(max(1.0e-5, relief_height)),
     )
 
     base_name = output_name or source.name + "_Relief"
@@ -691,6 +731,10 @@ def generate_relief(
         field["blurred_mask"],
         image_directory,
     )
+    heightmap_path = None
+    if blurred_path and (curve_fit is not None or normal_detail is not None):
+        heightmap_path = os.path.join(os.path.dirname(blurred_path), _safe_name(base_name + "_Height16") + ".png")
+        write_linear_png16(heightmap_path, field["height"])
     relief = _build_relief_mesh(
         source=source,
         name=base_name,
@@ -723,7 +767,8 @@ def generate_relief(
         "blurred_image": blurred_image.name,
         "depth_image_path": raw_path,
         "blurred_image_path": blurred_path,
-        "corrective_smooth_modifier": None if edge_smooth else "Relief Corrective Smooth",
+        "heightmap_16_path": heightmap_path,
+        "corrective_smooth_modifier": None if edge_smooth or curve_fit is not None or normal_detail is not None else "Relief Corrective Smooth",
         "undercut_free_along_projection": True,
     }
 
@@ -758,6 +803,8 @@ def refresh_relief_preview(
     edge_smooth_radius: float = 1.5,
     edge_smooth_threshold: float = 0.04,
     edge_smooth_strength: float = 0.7,
+    curve_fit: Optional[Tuple[float, float, float, float, float, float]] = None,
+    normal_detail: Optional[NormalDetailSettings] = None,
 ) -> Dict[str, Any]:
     """Rebuild a disposable low-resolution relief for interactive tuning."""
     source = bpy.data.objects.get(source_object)
@@ -795,6 +842,9 @@ def refresh_relief_preview(
         ),
         edge_smooth_threshold=edge_smooth_threshold,
         edge_smooth_strength=edge_smooth_strength,
+        curve_fit=curve_fit,
+        normal_detail=normal_detail,
+        normal_relief_height=float(max(1.0e-5, relief_height)),
     )
 
     remove_relief_preview()
