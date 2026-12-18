@@ -57,6 +57,10 @@ def _refresh_preview_scene(scene):
         base_shape=settings.base_shape,
         margin=settings.margin,
         blur_radius=settings.blur_radius,
+        edge_smooth=settings.edge_smooth,
+        edge_smooth_radius=settings.edge_smooth_radius,
+        edge_smooth_threshold=settings.edge_smooth_threshold / 100.0,
+        edge_smooth_strength=settings.edge_smooth_strength,
         depth_gamma=settings.depth_gamma,
         minimum_height=settings.minimum_height,
         corrective_smooth_factor=settings.smooth_factor,
@@ -207,6 +211,30 @@ class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
         default=1.25,
         min=0.0,
         max=64.0,
+        update=_preview_setting_changed,
+    )
+    edge_smooth: BoolProperty(
+        name="Edge-Preserving Height Smooth",
+        description="Smooth height only, with a fixed silhouette; replaces Gaussian Blur and Corrective Smooth",
+        default=False,
+        update=_preview_setting_changed,
+    )
+    edge_smooth_radius: FloatProperty(
+        name="Radius (px)",
+        description="Smoothing scale in pixels at final resolution",
+        default=1.5, min=0.5, max=4.0,
+        update=_preview_setting_changed,
+    )
+    edge_smooth_threshold: FloatProperty(
+        name="Protect Height Jumps (%)",
+        description="Height differences at or above this percentage of relief height are not averaged; lower preserves more fine detail",
+        default=4.0, min=0.1, max=100.0, soft_max=20.0,
+        update=_preview_setting_changed,
+    )
+    edge_smooth_strength: FloatProperty(
+        name="Strength",
+        description="Blend the smoothed height with the original",
+        default=0.7, min=0.0, max=1.0, subtype="FACTOR",
         update=_preview_setting_changed,
     )
     depth_gamma: FloatProperty(
@@ -463,6 +491,10 @@ class ORTHORELIEF_OT_Generate(bpy.types.Operator):
                 base_shape=settings.base_shape,
                 margin=settings.margin,
                 blur_radius=settings.blur_radius,
+                edge_smooth=settings.edge_smooth,
+                edge_smooth_radius=settings.edge_smooth_radius,
+                edge_smooth_threshold=settings.edge_smooth_threshold / 100.0,
+                edge_smooth_strength=settings.edge_smooth_strength,
                 depth_gamma=settings.depth_gamma,
                 minimum_height=settings.minimum_height,
                 corrective_smooth_factor=settings.smooth_factor,
@@ -648,7 +680,13 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         if settings.resolution > 768:
             image_box.label(text="High memory usage; generation may take time", icon="ERROR")
         image_box.prop(settings, "margin")
-        image_box.prop(settings, "blur_radius")
+        image_box.prop(settings, "edge_smooth")
+        if settings.edge_smooth:
+            image_box.prop(settings, "edge_smooth_radius")
+            image_box.prop(settings, "edge_smooth_threshold")
+            image_box.prop(settings, "edge_smooth_strength")
+        else:
+            image_box.prop(settings, "blur_radius")
         image_box.prop(settings, "depth_gamma")
         image_box.prop(settings, "minimum_height")
 
@@ -676,15 +714,19 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
                 text="Start Live Preview",
                 icon="PLAY",
             )
-        preview_box.label(text="Margin / Blur / Gamma update after 0.2 s", icon="INFO")
+        if settings.edge_smooth:
+            preview_box.label(text="Check fine details at final resolution", icon="INFO")
+        else:
+            preview_box.label(text="Margin / Blur / Gamma update after 0.2 s", icon="INFO")
 
         geometry_box = layout.box()
         geometry_box.label(text="Relief Geometry", icon="MOD_DISPLACE")
         geometry_box.prop(settings, "base_shape")
         geometry_box.prop(settings, "relief_height")
         geometry_box.prop(settings, "base_thickness")
-        geometry_box.prop(settings, "smooth_factor")
-        geometry_box.prop(settings, "smooth_iterations")
+        if not settings.edge_smooth:
+            geometry_box.prop(settings, "smooth_factor")
+            geometry_box.prop(settings, "smooth_iterations")
 
         output_box = layout.box()
         output_box.prop(settings, "save_images")

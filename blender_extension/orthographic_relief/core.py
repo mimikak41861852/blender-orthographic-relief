@@ -87,6 +87,54 @@ def _gaussian_blur(values: np.ndarray, sigma: float) -> np.ndarray:
     return np.apply_along_axis(convolve_same, 0, horizontal).astype(np.float32)
 
 
+def _smooth_height_preserving_edges(
+    values: np.ndarray,
+    mask: np.ndarray,
+    sigma_px: float,
+    height_threshold: float,
+    strength: float,
+) -> np.ndarray:
+    """Smooth only heights, without sampling background or moving masked edges."""
+    if strength <= 0.0 or sigma_px < 0.25 or height_threshold <= 0.0:
+        return values.copy()
+
+    occupied = mask > 0.5
+    rows, columns = values.shape
+    interior = occupied[1:-1, 1:-1].copy()
+    for y in range(3):
+        for x in range(3):
+            interior &= occupied[y:y + rows - 2, x:x + columns - 2]
+
+    # Center starts with weight 1; each neighbor's compact range kernel
+    # falls to zero at the specified height jump, so sharp steps are not averaged.
+    weighted_delta = np.zeros_like(values)
+    weight_sum = np.ones_like(values)
+    radius = math.ceil(2.0 * sigma_px)
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            distance_sq = dy * dy + dx * dx
+            if distance_sq == 0 or distance_sq > (2.0 * sigma_px) ** 2:
+                continue
+            y0, y1 = max(0, -dy), min(rows, rows - dy)
+            x0, x1 = max(0, -dx), min(columns, columns - dx)
+            center = np.s_[y0:y1, x0:x1]
+            neighbor = np.s_[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+            delta = values[neighbor] - values[center]
+            relative_delta = delta / height_threshold
+            weight = np.maximum(0.0, 1.0 - relative_delta * relative_delta)
+            weight *= weight
+            weight *= math.exp(-0.5 * distance_sq / (sigma_px * sigma_px))
+            weight *= occupied[neighbor]
+            weighted_delta[center] += weight * delta
+            weight_sum[center] += weight
+
+    result = values.copy()
+    result_interior = result[1:-1, 1:-1]
+    change = weighted_delta[1:-1, 1:-1] / weight_sum[1:-1, 1:-1]
+    result_interior[interior] += strength * change[interior]
+    return result
+
+
 def _capture_height_field(
     source: bpy.types.Object,
     right: Vector,
@@ -99,6 +147,10 @@ def _capture_height_field(
     blur_radius: float,
     depth_gamma: float,
     minimum_height: float,
+    edge_smooth: bool = False,
+    edge_smooth_radius: float = 1.5,
+    edge_smooth_threshold: float = 0.04,
+    edge_smooth_strength: float = 0.7,
 ) -> Dict[str, Any]:
     vertices, polygons = _evaluated_world_geometry(source)
     bvh = BVHTree.FromPolygons(vertices, polygons, all_triangles=False)
@@ -181,11 +233,22 @@ def _capture_height_field(
         (1.0 - minimum_height)
         * np.power(raw_height[mask > 0.5], depth_gamma)
     )
-    blurred_height = np.clip(_gaussian_blur(raw_height, blur_radius), 0.0, 1.0)
-    blurred_mask = np.clip(_gaussian_blur(mask, blur_radius), 0.0, 1.0)
+    if edge_smooth:
+        blurred_height = _smooth_height_preserving_edges(
+            raw_height,
+            mask,
+            min(4.0, max(0.0, float(edge_smooth_radius))),
+            min(1.0, max(0.001, float(edge_smooth_threshold))),
+            min(1.0, max(0.0, float(edge_smooth_strength))),
+        )
+        blurred_mask = mask.copy()
+    else:
+        blurred_height = np.clip(_gaussian_blur(raw_height, blur_radius), 0.0, 1.0)
+        blurred_mask = np.clip(_gaussian_blur(mask, blur_radius), 0.0, 1.0)
 
     return {
         "raw_height": raw_height,
+        "edge_smooth": edge_smooth,
         "height": blurred_height,
         "mask": mask,
         "blurred_mask": blurred_mask,
@@ -533,6 +596,12 @@ def _build_relief_mesh(
     # makes the requested modifier contribute an actual, gentle surface pass.
     modifier.use_only_smooth = True
 
+    if field["edge_smooth"]:
+        # A 3D smoothing pass can change projected XY coordinates. Keep it
+        # out of this mode while preserving the original mode and controls.
+        relief.modifiers.remove(modifier)
+
+    relief["relief_edge_smooth"] = bool(field["edge_smooth"])
     relief["relief_source"] = source.name
     relief["relief_projection_is_height_field"] = True
     relief["relief_undercut_free_direction"] = tuple(normal)
@@ -558,6 +627,10 @@ def generate_relief(
     corrective_smooth_iterations: int = 2,
     save_images: bool = True,
     output_directory: Optional[str] = "//relief_output",
+    edge_smooth: bool = False,
+    edge_smooth_radius: float = 1.5,
+    edge_smooth_threshold: float = 0.04,
+    edge_smooth_strength: float = 0.7,
 ) -> Dict[str, Any]:
     """Create an undercut-free relief from the front-most orthographic depth image."""
     resolution_x = int(max(8, min(1024, resolution_x)))
@@ -598,6 +671,10 @@ def generate_relief(
         blur_radius=blur_radius,
         depth_gamma=depth_gamma,
         minimum_height=minimum_height,
+        edge_smooth=edge_smooth,
+        edge_smooth_radius=edge_smooth_radius,
+        edge_smooth_threshold=edge_smooth_threshold,
+        edge_smooth_strength=edge_smooth_strength,
     )
 
     base_name = output_name or source.name + "_Relief"
@@ -646,7 +723,7 @@ def generate_relief(
         "blurred_image": blurred_image.name,
         "depth_image_path": raw_path,
         "blurred_image_path": blurred_path,
-        "corrective_smooth_modifier": "Relief Corrective Smooth",
+        "corrective_smooth_modifier": None if edge_smooth else "Relief Corrective Smooth",
         "undercut_free_along_projection": True,
     }
 
@@ -677,6 +754,10 @@ def refresh_relief_preview(
     minimum_height: float = 0.03,
     corrective_smooth_factor: float = 0.15,
     corrective_smooth_iterations: int = 2,
+    edge_smooth: bool = False,
+    edge_smooth_radius: float = 1.5,
+    edge_smooth_threshold: float = 0.04,
+    edge_smooth_strength: float = 0.7,
 ) -> Dict[str, Any]:
     """Rebuild a disposable low-resolution relief for interactive tuning."""
     source = bpy.data.objects.get(source_object)
@@ -706,6 +787,14 @@ def refresh_relief_preview(
         blur_radius=float(max(0.0, min(64.0, preview_blur))),
         depth_gamma=float(max(0.05, min(10.0, depth_gamma))),
         minimum_height=float(max(0.0, min(1.0, minimum_height))),
+        edge_smooth=edge_smooth,
+        # Keep at least immediate neighbors in small previews. The final mesh
+        # always uses the selected radius at the actual output resolution.
+        edge_smooth_radius=max(
+            0.75, edge_smooth_radius * preview_resolution / final_resolution
+        ),
+        edge_smooth_threshold=edge_smooth_threshold,
+        edge_smooth_strength=edge_smooth_strength,
     )
 
     remove_relief_preview()
