@@ -1,5 +1,9 @@
 # Orthographic Relief
 
+## 1.6.4 preview
+
+In **Relief Geometry**, choose **Source Silhouette → Smooth Silhouette → Spline Outline** to fit closed contours. **Outline Offset (mm)** expands the fitted perimeter per side and shrinks holes. **Base Draft Angle** then widens the back below the relief. Both stages default to off. They disable Corrective Smooth when active. See [settings and limitations (日本語)](BASE_DRAFT_JA.md).
+
 Orthographic Relief is a manual Blender extension that converts the active mesh
 into a solid relief with no undercuts along a selected projection direction.
 

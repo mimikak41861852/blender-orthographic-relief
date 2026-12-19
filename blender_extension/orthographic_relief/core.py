@@ -551,6 +551,9 @@ def _build_relief_mesh(
     base_shape: str,
     corrective_smooth_factor: float,
     corrective_smooth_iterations: int,
+    base_draft_angle: float = 0.0,
+    silhouette_smooth: int = 0,
+    outline_offset: float = 0.0,
 ) -> bpy.types.Object:
     heights: np.ndarray = field["height"] * relief_height
     resolution_y, resolution_x = heights.shape
@@ -600,6 +603,26 @@ def _build_relief_mesh(
             )
         )
 
+    rounded = silhouette_smooth and base_shape == "SILHOUETTE"
+    splits = {}
+    if rounded and silhouette_smooth == 2:
+        from .outline import fit
+        splits = fit(mesh_vertices, faces, len(top_vertex_indices), top_face_count, right, up, min(u_values[1]-u_values[0], v_values[1]-v_values[0]), outline_offset)
+    elif rounded:
+        from .base_draft import smooth_boundary
+        smooth_boundary(mesh_vertices, faces, len(top_vertex_indices), top_face_count,
+                        normal, min(u_values[1]-u_values[0], v_values[1]-v_values[0]))
+    if base_draft_angle:
+        from .base_draft import draft
+        draft(mesh_vertices, faces, len(top_vertex_indices), top_face_count,
+              base_shape, normal, base_thickness, base_draft_angle)
+    extra_top = []
+    if splits:
+        for j, pair in splits.items():
+            faces[j] = pair[0]
+            if j < top_face_count:
+                extra_top.append(len(faces))
+            faces.append(pair[1])
     mesh = bpy.data.meshes.new(name + "Mesh")
     mesh.from_pydata(mesh_vertices, [], faces)
     mesh.update(calc_edges=True)
@@ -612,6 +635,8 @@ def _build_relief_mesh(
         bpy.context.scene.collection.children.link(output_collection)
     output_collection.objects.link(relief)
 
+    for j in extra_top:
+        mesh.polygons[j].use_smooth = True
     for polygon_index in range(top_face_count):
         mesh.polygons[polygon_index].use_smooth = True
 
@@ -629,7 +654,7 @@ def _build_relief_mesh(
     # makes the requested modifier contribute an actual, gentle surface pass.
     modifier.use_only_smooth = True
 
-    if field["edge_smooth"] or field.get("curve_fit", False) or field.get("normal_detail", False):
+    if rounded or base_draft_angle or field["edge_smooth"] or field.get("curve_fit", False) or field.get("normal_detail", False):
         # A 3D smoothing pass can change projected XY coordinates. Keep it
         # out of this mode while preserving the original mode and controls.
         relief.modifiers.remove(modifier)
@@ -640,6 +665,7 @@ def _build_relief_mesh(
     relief["relief_source"] = source.name
     relief["relief_projection_is_height_field"] = True
     relief["relief_undercut_free_direction"] = tuple(normal)
+    relief["relief_base_draft_deg"] = base_draft_angle
     relief["relief_base_shape"] = base_shape
     return relief
 
@@ -653,6 +679,9 @@ def generate_relief(
     fit_resolution_to_aspect: bool = False,
     relief_height: float = 0.25,
     base_thickness: float = 0.1,
+    base_draft_angle: float = 0.0,
+    silhouette_smooth: int = 0,
+    outline_offset: float = 0.0,
     base_shape: str = "SILHOUETTE",
     margin: float = 0.05,
     blur_radius: float = 1.25,
@@ -745,6 +774,9 @@ def generate_relief(
         relief_height=relief_height,
         base_thickness=base_thickness,
         base_shape=base_shape,
+        base_draft_angle=base_draft_angle,
+        silhouette_smooth=silhouette_smooth,
+        outline_offset=outline_offset,
         corrective_smooth_factor=corrective_smooth_factor,
         corrective_smooth_iterations=corrective_smooth_iterations,
     )
@@ -768,7 +800,7 @@ def generate_relief(
         "depth_image_path": raw_path,
         "blurred_image_path": blurred_path,
         "heightmap_16_path": heightmap_path,
-        "corrective_smooth_modifier": None if edge_smooth or curve_fit is not None or normal_detail is not None else "Relief Corrective Smooth",
+        "corrective_smooth_modifier": None if (silhouette_smooth and base_shape == "SILHOUETTE") or base_draft_angle or edge_smooth or curve_fit is not None or normal_detail is not None else "Relief Corrective Smooth",
         "undercut_free_along_projection": True,
     }
 
@@ -792,6 +824,9 @@ def refresh_relief_preview(
     fit_resolution_to_aspect: bool = True,
     relief_height: float = 0.25,
     base_thickness: float = 0.1,
+    base_draft_angle: float = 0.0,
+    silhouette_smooth: int = 0,
+    outline_offset: float = 0.0,
     base_shape: str = "SILHOUETTE",
     margin: float = 0.05,
     blur_radius: float = 1.25,
@@ -858,6 +893,9 @@ def refresh_relief_preview(
         relief_height=float(max(1.0e-5, relief_height)),
         base_thickness=float(max(1.0e-5, base_thickness)),
         base_shape=base_shape,
+        base_draft_angle=base_draft_angle,
+        silhouette_smooth=silhouette_smooth,
+        outline_offset=outline_offset,
         corrective_smooth_factor=float(
             max(-10.0, min(10.0, corrective_smooth_factor))
         ),

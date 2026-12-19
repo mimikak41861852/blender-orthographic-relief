@@ -72,6 +72,9 @@ def _refresh_preview_scene(scene):
         fit_resolution_to_aspect=settings.fit_resolution_to_aspect,
         relief_height=settings.relief_height,
         base_thickness=settings.base_thickness,
+        base_draft_angle=settings.base_draft_angle,
+        silhouette_smooth=(2 if settings.silhouette_smooth and settings.spline_outline else settings.silhouette_smooth),
+        outline_offset=settings.outline_offset_mm / (1000.0 * scene.unit_settings.scale_length),
         base_shape=settings.base_shape,
         margin=settings.margin,
         blur_radius=settings.blur_radius,
@@ -196,6 +199,22 @@ class ORTHORELIEF_PG_Settings(bpy.types.PropertyGroup):
         default=0.1,
         min=0.00001,
         unit="LENGTH",
+        update=_preview_setting_changed,
+    )
+    outline_offset_mm: FloatProperty(
+        name="Outline Offset (mm)", description="Outward distance per side from the fitted spline. Holes shrink. Applied before base draft",
+        default=0.0, min=0.0, soft_max=1.0, precision=3, step=1, update=_preview_setting_changed)
+    spline_outline: BoolProperty(name="Spline Outline", default=False, update=_preview_setting_changed,
+        description="Approximate each closed outline with a periodic cubic B-spline. Rounds sharp corners")
+    silhouette_smooth: BoolProperty(
+        name="Smooth Silhouette",
+        description="Round pixel steps in the outline only. Disables Corrective Smooth",
+        default=False, update=_preview_setting_changed,
+    )
+    base_draft_angle: FloatProperty(
+        name="Base Draft Angle (°)",
+        description="Degrees from vertical below the relief only. Widens the back and shrinks holes. Corrective Smooth disabled automatically",
+        default=0, min=0, max=45, precision=3,
         update=_preview_setting_changed,
     )
     base_shape: EnumProperty(
@@ -558,6 +577,9 @@ class ORTHORELIEF_OT_Generate(bpy.types.Operator):
                 fit_resolution_to_aspect=settings.fit_resolution_to_aspect,
                 relief_height=settings.relief_height,
                 base_thickness=settings.base_thickness,
+                base_draft_angle=settings.base_draft_angle,
+                silhouette_smooth=(2 if settings.silhouette_smooth and settings.spline_outline else settings.silhouette_smooth),
+                outline_offset=settings.outline_offset_mm / (1000.0 * context.scene.unit_settings.scale_length),
                 base_shape=settings.base_shape,
                 margin=settings.margin,
                 blur_radius=settings.blur_radius,
@@ -821,6 +843,17 @@ class ORTHORELIEF_PT_MainPanel(bpy.types.Panel):
         geometry_box.prop(settings, "base_shape")
         geometry_box.prop(settings, "relief_height")
         geometry_box.prop(settings, "base_thickness")
+        geometry_box.prop(settings, "base_draft_angle")
+        if settings.base_shape == 'SILHOUETTE':
+            geometry_box.prop(settings, "silhouette_smooth")
+            if settings.silhouette_smooth:
+                geometry_box.prop(settings, "spline_outline")
+                if settings.spline_outline:
+                    geometry_box.prop(settings, "outline_offset_mm", slider=True)
+                    geometry_box.label(text="Per side after fitting • holes shrink")
+        if settings.base_draft_angle:
+            geometry_box.label(text="Base only • back expands, holes shrink")
+            geometry_box.label(text="Corrective Smooth disabled for draft")
         if not settings.edge_smooth and not settings.curve_fit and not settings.normal_detail_enabled:
             geometry_box.prop(settings, "smooth_factor")
             geometry_box.prop(settings, "smooth_iterations")
